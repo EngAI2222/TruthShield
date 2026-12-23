@@ -1,0 +1,2 @@
+exp_id,model,dataset,samples_per_class,lr,epochs,best_val_auc,test_auc,test_f1,test_acc
+EXP-001,convnext_tiny.fb_in22k_ft_in1k,Hemg/AI-Generated-vs-Real-Images-Datasets,1500,0.0001,6,0.9883,0.9895,0.9451,0.9422
