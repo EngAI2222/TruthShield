@@ -1,5 +1,9 @@
+import base64
+import csv
+import html
 import io
 import time
+import webbrowser
 from datetime import datetime
 from pathlib import Path
 from tkinter import (
@@ -38,6 +42,80 @@ load_time_ms = (time.perf_counter() - load_start) * 1000
 V2_W = V2_H = 224
 face_cascade = engine.face_cascade
 CALIB_NOTE = "معايَر" if engine.calibrated else "غير معايَر"
+
+FEEDBACK_ROOT = Path("feedback_data")
+REPORTS_DIR = Path("outputs/reports")
+RLM = "\u200f"  # Right-to-Left Mark لضبط محاذاة العربي والأرقام في Tkinter
+
+
+def to_ar_digits(value):
+    """تحويل الأرقام الإنجليزية إلى أرقام عربية هندية للعرض التقريري."""
+    trans = str.maketrans("0123456789.", "٠١٢٣٤٥٦٧٨٩٫")
+    return str(value).translate(trans)
+
+
+def rgb_to_base64_png(img_rgb, size=(240, 240)):
+    pil_im = Image.fromarray(np.ascontiguousarray(img_rgb))
+    if size is not None:
+        pil_im = pil_im.resize(size, Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    pil_im.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def save_feedback_sample(rec, target_label, source_mode="auto"):
+    """
+    حفظ الصورة المصنفة في مجلدات التعلم المستمر (Active Learning):
+    - auto: أرشفة تلقائية حسب قرار النظام
+    - verified: تأكيد/تصحيح بشري جاهز لتدريب النسخة القادمة (EXP-002)
+    """
+    label_folder = target_label.lower()  # real / fake / suspicious
+    sub_root = FEEDBACK_ROOT / ("verified" if source_mode == "verified" else "auto_archive")
+    out_dir = sub_root / label_folder
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:18]
+    stem = Path(rec["name"]).stem
+    safe_stem = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in stem)[:40]
+    out_img_path = out_dir / f"{safe_stem}_{ts}.jpg"
+
+    bgr = cv2.cvtColor(rec["orig_rgb"], cv2.COLOR_RGB2BGR)
+    cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])[1].tofile(str(out_img_path))
+
+    log_file = FEEDBACK_ROOT / "feedback_log.csv"
+    write_header = not log_file.exists()
+    with open(log_file, "a", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        if write_header:
+            writer.writerow(
+                [
+                    "timestamp",
+                    "mode",
+                    "original_name",
+                    "saved_path",
+                    "model_label",
+                    "final_label",
+                    "umm_fake_pct",
+                    "v2_fake_pct",
+                    "fused_fake_pct",
+                    "ela_mean",
+                ]
+            )
+        writer.writerow(
+            [
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                source_mode,
+                rec["name"],
+                str(out_img_path),
+                rec["label"],
+                target_label.upper(),
+                f"{rec['umm_fake_pct']:.2f}",
+                f"{rec['v2_fake_pct']:.2f}",
+                f"{rec['prob_fake_pct']:.2f}",
+                f"{rec['ela_mean']:.2f}",
+            ]
+        )
+    return out_img_path
 
 
 # ================= 2. التحليل الجنائي =================
@@ -178,10 +256,10 @@ def analyze_rgb_array(img_rgb, source_name, source_path):
             max(0, y - pad_h) : min(orig_h, y + h + pad_h),
             max(0, x - pad_w) : min(orig_w, x + w + pad_w),
         ]
-        face_status = f"تم اكتشاف وجه ({w}x{h} بكسل) مع هامش 15%"
+        face_status = f"تم اكتشاف وجه بأبعاد ({to_ar_digits(w)} × {to_ar_digits(h)} بكسل) مع هامش ١٥٪"
     else:
         face = img_rgb
-        face_status = "لم يُكتشف وجه واضح - تم فحص الصورة كاملة"
+        face_status = "لم يُكتشف وجه واضح، وتم فحص الصورة كاملة"
 
     face_resized = cv2.resize(face, (V2_W, V2_H))
 
@@ -196,14 +274,17 @@ def analyze_rgb_array(img_rgb, source_name, source_path):
     confidence = prob_fake * 100 if label != "REAL" else prob_real * 100
 
     heatmap_img, max_impact = generate_heatmap_rgb(face_resized, prob_fake_v2, grid_size=8)
-    ela_img, ela_mean = generate_ela_rgb(face)  # على الوجه بحجمه الأصلي بدون تصغير
+    ela_img, ela_mean = generate_ela_rgb(face)
     fft_img = generate_fft_rgb(face_resized)
     total_ms = (time.perf_counter() - t0) * 1000
 
-    return {
+    rec = {
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "path": str(source_path),
         "name": source_name,
-        "orig_size": f"{orig_w}x{orig_h} بكسل",
+        "orig_w": orig_w,
+        "orig_h": orig_h,
+        "orig_size": f"{to_ar_digits(orig_w)} × {to_ar_digits(orig_h)} بكسل",
         "face_status": face_status,
         "label": label,
         "label_ar": label_ar,
@@ -223,7 +304,9 @@ def analyze_rgb_array(img_rgb, source_name, source_path):
         "heatmap_rgb": heatmap_img,
         "ela_rgb": ela_img,
         "fft_rgb": fft_img,
+        "verified_label": None,
     }
+    return rec
 
 
 def analyze_single_image(img_path):
@@ -235,29 +318,192 @@ def analyze_single_image(img_path):
     return analyze_rgb_array(img_rgb, Path(img_path).name, img_path)
 
 
+# ================= 3. صياغة التقرير الجنائي الذكي + التقرير المصور HTML =================
+def build_ai_interpretation(rec):
+    """توليد قراءة جنائية ذكية مفهومة للمستخدم النهائي."""
+    if rec["label"] == "FAKE":
+        summary = (
+            "أظهرت الفحوصات مؤشرات قوية على أن هذه الصورة مولّدة بالذكاء الاصطناعي أو خضعت لتعديل رقمي مؤثر، "
+            "حيث تجاوزت نسبة التزييف عتبة القرار المعتمدة."
+        )
+        recommendation = "عدم اعتماد الصورة كدليل موثوق دون التحقق من مصدرها الأصلي، ومراجعة المناطق المضيئة في لوحة ELA وخريطة الحساسية."
+    elif rec["label"] == "SUSPICIOUS":
+        summary = (
+            "تقع الصورة في المنطقة الرمادية (مشتبه بها)؛ قد تكون صورة حقيقية خضعت لضغط شديد أو فلاتر تحسين، "
+            "أو صورة معدّلة جزئياً."
+        )
+        recommendation = "يُنصح بالفحص البصري اليدوي لخريطة ELA وطيف الترددات FFT وطلب النسخة الأصلية غير المضغوطة."
+    else:
+        summary = (
+            "تُظهر الصورة خصائص بصرية طبيعية متوافقة مع التصوير الفوتوغرافي الحقيقي، "
+            "ولم يرصد المحرك الرئيسي بصمات توليد اصطناعي تتجاوز عتبة الاشتباه."
+        )
+        recommendation = "الصورة مرجّحة بأنها حقيقية ويمكن التعامل معها بدرجة موثوقية عالية."
+
+    if rec["ela_mean"] < 3.0:
+        ela_note = "تجانس طبيعي في مستوى ضغط الصورة (لا توجد فروقات ضغط حادة ظاهرة)."
+    elif rec["ela_mean"] < 8.0:
+        ela_note = "تفاوت متوسط في مستوى الضغط؛ قد ينتج عن إعادة الحفظ أو تعديل خفيف."
+    else:
+        ela_note = "تفاوت مرتفع في مستوى الخطأ؛ مؤشر يستدعي فحص المناطق الساطعة لاحتمال وجود قصّ أو لصق."
+
+    if rec["max_heat_impact"] < 5.0:
+        heat_note = "تأثير موضعي منخفض في خريطة الحساسية البصرية."
+    else:
+        heat_note = "تركّز واضح في خريطة الحساسية البصرية على مناطق محددة من الوجه."
+
+    return summary, ela_note, heat_note, recommendation
+
+
 def format_single_report(rec):
-    return (
-        "====================================================================\n"
-        f"تقرير الفحص الجنائي للصورة: {rec['name']}\n"
-        "====================================================================\n"
-        f"- اسم الملف          : {rec['name']}\n"
-        f"- مسار الملف         : {rec['path']}\n"
-        f"- الأبعاد الأصلية    : {rec['orig_size']}\n"
-        f"- حالة كشف الوجه     : {rec['face_status']}\n"
-        "--------------------------------------------------------------------\n"
-        f"- القرار النهائي     : {rec['label']} - {rec['label_ar']}\n"
-        f"- درجة الخطورة المقدّرة : {rec['confidence']:.2f}%  (دمج {CALIB_NOTE})\n"
-        f"- مستوى الخطورة      : {rec['risk']}\n"
-        "--------------------------------------------------------------------\n"
-        f"- نسبة التزييف (نموذج umm-maybe، وزن {engine.w_umm:.2f}) : {rec['umm_fake_pct']:.2f}%\n"
-        f"- نسبة التزييف (نموذج V2، وزن {engine.w_v2:.2f})         : {rec['v2_fake_pct']:.2f}%\n"
-        f"- النسبة المدمجة (تزييف / حقيقة)      : {rec['prob_fake_pct']:.2f}% / {rec['prob_real_pct']:.2f}%\n"
-        "--------------------------------------------------------------------\n"
-        f"- أعلى تأثير في خريطة الحساسية (V2)     : {rec['max_heat_impact']:.2f}%\n"
-        f"- متوسط قيمة خطأ الضغط (ELA Mean)       : {rec['ela_mean']:.2f}\n"
-        f"- زمن استدلال النموذجين / الزمن الكلي  : {rec['inf_ms']:.1f} ms / {rec['total_ms']:.0f} ms\n"
-        "====================================================================\n"
+    summary, ela_note, heat_note, recommendation = build_ai_interpretation(rec)
+
+    verdict_ar_badge = {
+        "REAL": "حقيقية (أصلية)",
+        "SUSPICIOUS": "مشتبه بها (تحتاج مراجعة)",
+        "FAKE": "مزيفة / مولّدة بالذكاء الاصطناعي",
+    }.get(rec["label"], rec["label_ar"])
+
+    lines = [
+        "══════════════════════════════════════════════════════════════",
+        "🛡️ تقرير الفحص الجنائي الذكي — درع الحقيقة (TruthShield AI)",
+        "══════════════════════════════════════════════════════════════",
+        "",
+        "١) الملخص التنفيذي والقرار النهائي:",
+        f"• الحكم النهائي: {verdict_ar_badge}",
+        f"• درجة الثقة في القرار: {to_ar_digits(format(rec['confidence'], '.2f'))}٪",
+        f"• مستوى الخطورة: {rec['risk']}",
+        f"• القراءة الذكية: {summary}",
+        "",
+        "٢) بيانات الصورة المفحوصة:",
+        f"• اسم الملف: {rec['name']}",
+        f"• الأبعاد الأصلية: {rec['orig_size']}",
+        f"• حالة كشف الوجه: {rec['face_status']}",
+        f"• وقت الفحص: {to_ar_digits(rec['timestamp'])}",
+        "",
+        "٣) مؤشرات محرك الذكاء الاصطناعي (الدمج المعايَر):",
+        f"• احتمال التزييف الكلي: {to_ar_digits(format(rec['prob_fake_pct'], '.2f'))}٪  |  احتمال الحقيقة: {to_ar_digits(format(rec['prob_real_pct'], '.2f'))}٪",
+        f"• محرك القرار الرئيسي (UMM - وزن {to_ar_digits(format(engine.w_umm, '.2f'))}): {to_ar_digits(format(rec['umm_fake_pct'], '.2f'))}٪ تزييف",
+        f"• محرك الخريطة الحرارية (V2 - وزن {to_ar_digits(format(engine.w_v2, '.2f'))}): {to_ar_digits(format(rec['v2_fake_pct'], '.2f'))}٪ (للتفسير البصري فقط)",
+        f"• عتبات القرار المعتمدة: أقل من ٣٥٪ حقيقية | ٣٥٪ إلى ٥٠٪ مشتبه بها | ٥٠٪ فأعلى مزيفة",
+        "",
+        "٤) قراءة الأدلة الجنائية البصرية:",
+        f"• تحليل مستوى الخطأ (ELA): متوسط {to_ar_digits(format(rec['ela_mean'], '.2f'))} — {ela_note}",
+        f"• خريطة الحساسية (Occlusion): أعلى تأثير {to_ar_digits(format(rec['max_heat_impact'], '.2f'))}٪ — {heat_note}",
+        f"• طيف الترددات (FFT): متاح للمقارنة البصرية للكشف عن الأنماط الدورية للتوليد الصناعي.",
+        f"• زمن الاستدلال / الزمن الكلي: {to_ar_digits(format(rec['inf_ms'], '.1f'))} مللي ثانية / {to_ar_digits(format(rec['total_ms'], '.0f'))} مللي ثانية",
+        "",
+        "٥) التوصية الجنائية:",
+        f"• {recommendation}",
+        "══════════════════════════════════════════════════════════════",
+    ]
+    return "\n".join(RLM + line for line in lines)
+
+
+def export_printable_html_report(rec):
+    """إنشاء تقرير HTML عربي RTL احترافي متضمن الصور الأربع وجاهز للطباعة كـ PDF."""
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    summary, ela_note, heat_note, recommendation = build_ai_interpretation(rec)
+
+    badge_bg = {"REAL": "#059669", "SUSPICIOUS": "#d97706", "FAKE": "#dc2626"}.get(
+        rec["label"], "#2563eb"
     )
+    verdict_ar = {
+        "REAL": "صورة حقيقية (أصلية)",
+        "SUSPICIOUS": "صورة مشتبه بها (تحتاج مراجعة)",
+        "FAKE": "صورة مزيفة / مولّدة بالذكاء الاصطناعي",
+    }.get(rec["label"], rec["label_ar"])
+
+    img_face_b64 = rgb_to_base64_png(rec["face_rgb"])
+    img_heat_b64 = rgb_to_base64_png(rec["heatmap_rgb"])
+    img_ela_b64 = rgb_to_base64_png(rec["ela_rgb"])
+    img_fft_b64 = rgb_to_base64_png(rec["fft_rgb"])
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8" />
+<title>تقرير الفحص الجنائي — TruthShield AI</title>
+<style>
+  * {{ box-sizing: border-box; font-family: 'Segoe UI', Tahoma, Arial, sans-serif; }}
+  body {{ background: #f1f5f9; color: #0f172a; margin: 0; padding: 24px; direction: rtl; }}
+  .page {{ max-width: 960px; margin: auto; background: #ffffff; border-radius: 14px; padding: 28px 32px; box-shadow: 0 8px 28px rgba(15,23,42,0.08); }}
+  .header {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #e2e8f0; padding-bottom: 16px; margin-bottom: 20px; }}
+  .title h1 {{ margin: 0; font-size: 24px; color: #0f172a; }}
+  .title p {{ margin: 4px 0 0; color: #475569; font-size: 13px; }}
+  .print-btn {{ background: #2563eb; color: #fff; border: none; padding: 10px 18px; border-radius: 8px; font-weight: bold; cursor: pointer; font-size: 14px; }}
+  .verdict-box {{ background: {badge_bg}; color: #fff; padding: 18px 22px; border-radius: 12px; margin-bottom: 22px; }}
+  .verdict-box h2 {{ margin: 0 0 6px; font-size: 20px; }}
+  .verdict-box p {{ margin: 0; font-size: 14px; opacity: 0.96; line-height: 1.7; }}
+  .grid-4 {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 22px; }}
+  .card-img {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px; text-align: center; }}
+  .card-img img {{ width: 100%; border-radius: 6px; display: block; }}
+  .card-img span {{ display: block; margin-top: 8px; font-size: 12px; font-weight: bold; color: #334155; }}
+  table {{ width: 100%; border-collapse: collapse; margin-bottom: 20px; font-size: 14px; }}
+  th, td {{ border: 1px solid #e2e8f0; padding: 10px 12px; text-align: right; }}
+  th {{ background: #f8fafc; color: #1e293b; width: 34%; }}
+  .section-title {{ font-size: 16px; color: #1e293b; border-right: 4px solid #2563eb; padding-right: 10px; margin: 18px 0 10px; }}
+  .rec-box {{ background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 14px 16px; font-size: 14px; line-height: 1.8; }}
+  .footer {{ margin-top: 24px; text-align: center; color: #64748b; font-size: 12px; border-top: 1px solid #e2e8f0; padding-top: 12px; }}
+  @media print {{
+    body {{ background: #fff; padding: 0; }}
+    .page {{ box-shadow: none; padding: 10px; }}
+    .print-btn {{ display: none; }}
+  }}
+</style>
+</head>
+<body>
+  <div class="page">
+    <div class="header">
+      <div class="title">
+        <h1>🛡️ تقرير الفحص الجنائي الذكي — TruthShield AI</h1>
+        <p>نظام محلي للتحقق من أصالة الصور وكشف التزييف العميق | تاريخ الفحص: {to_ar_digits(rec['timestamp'])}</p>
+      </div>
+      <button class="print-btn" onclick="window.print()">🖨️ طباعة / حفظ PDF</button>
+    </div>
+
+    <div class="verdict-box">
+      <h2>القرار النهائي: {verdict_ar} — درجة الثقة: {to_ar_digits(f"{rec['confidence']:.2f}")}٪</h2>
+      <p>{html.escape(summary)}</p>
+    </div>
+
+    <h3 class="section-title">اللوحات الجنائية والبصرية للصورة المفحوصة</h3>
+    <div class="grid-4">
+      <div class="card-img"><img src="data:image/png;base64,{img_face_b64}" /><span>١. الصورة / الوجه المفحوص</span></div>
+      <div class="card-img"><img src="data:image/png;base64,{img_heat_b64}" /><span>٢. خريطة الحساسية (Occlusion)</span></div>
+      <div class="card-img"><img src="data:image/png;base64,{img_ela_b64}" /><span>٣. تحليل مستوى الخطأ (ELA)</span></div>
+      <div class="card-img"><img src="data:image/png;base64,{img_fft_b64}" /><span>٤. طيف الترددات (FFT)</span></div>
+    </div>
+
+    <h3 class="section-title">تفاصيل الفحص ومؤشرات الذكاء الاصطناعي</h3>
+    <table>
+      <tr><th>اسم الملف</th><td>{html.escape(rec['name'])}</td></tr>
+      <tr><th>الأبعاد الأصلية وحالة الوجه</th><td>{rec['orig_size']} — {html.escape(rec['face_status'])}</td></tr>
+      <tr><th>نسبة التزييف / الحقيقة (الدمج المعايَر)</th><td>تزييف: <strong>{to_ar_digits(f"{rec['prob_fake_pct']:.2f}")}٪</strong> &nbsp;|&nbsp; حقيقة: <strong>{to_ar_digits(f"{rec['prob_real_pct']:.2f}")}٪</strong></td></tr>
+      <tr><th>محرك القرار الرئيسي (UMM - وزن {to_ar_digits(f"{engine.w_umm:.2f}")})</th><td>{to_ar_digits(f"{rec['umm_fake_pct']:.2f}")}٪ تزييف</td></tr>
+      <tr><th>محرك التفسير البصري (V2 - وزن {to_ar_digits(f"{engine.w_v2:.2f}")})</th><td>{to_ar_digits(f"{rec['v2_fake_pct']:.2f}")}٪ (لخريطة الحساسية فقط)</td></tr>
+      <tr><th>تحليل مستوى الخطأ (ELA)</th><td>متوسط {to_ar_digits(f"{rec['ela_mean']:.2f}")} — {html.escape(ela_note)}</td></tr>
+      <tr><th>خريطة الحساسية (Occlusion)</th><td>أعلى تأثير {to_ar_digits(f"{rec['max_heat_impact']:.2f}")}٪ — {html.escape(heat_note)}</td></tr>
+      <tr><th>زمن الاستدلال والزمن الكلي</th><td>{to_ar_digits(f"{rec['inf_ms']:.1f}")} مللي ثانية / {to_ar_digits(f"{rec['total_ms']:.0f}")} مللي ثانية</td></tr>
+    </table>
+
+    <h3 class="section-title">التوصية الجنائية</h3>
+    <div class="rec-box">
+      <strong>التوصية:</strong> {html.escape(recommendation)}
+    </div>
+
+    <div class="footer">
+      تم إنشاء هذا التقرير محلياً بنسبة ١٠٠٪ عبر نظام <strong>TruthShield AI</strong> دون إرسال أي بيانات إلى خوادم خارجية.
+    </div>
+  </div>
+</body>
+</html>
+"""
+    stem = Path(rec["name"]).stem
+    safe_stem = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in stem)[:40]
+    out_file = REPORTS_DIR / f"Report_{safe_stem}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.html"
+    out_file.write_text(html_doc, encoding="utf-8")
+    return out_file
 
 
 def compare_two_records(rec1, rec2):
@@ -293,36 +539,36 @@ def compare_two_records(rec1, rec2):
     heat_rgb = cv2.cvtColor(heat_bgr, cv2.COLOR_BGR2RGB)
     diff_overlay = cv2.addWeighted(img2.astype(np.uint8), 0.55, heat_rgb, 0.45, 0)
 
-    report = (
-        "====================================================================\n"
-        "تقرير المقارنة الجنائية والتشابه بين الصورتين\n"
-        "====================================================================\n"
-        f"- الصورة الأولى (المرجع): {rec1['name']} | القرار: {rec1['label']} | التزييف: {rec1['prob_fake_pct']:.1f}%\n"
-        f"- الصورة الثانية (المقارنة): {rec2['name']} | القرار: {rec2['label']} | التزييف: {rec2['prob_fake_pct']:.1f}%\n"
-        "--------------------------------------------------------------------\n"
-        f"- نسبة التشابه العام بين الوجهين        : {similarity_pct:.2f}%\n"
-        f"- نسبة الاختلاف العام بين الوجهين       : {difference_pct:.2f}%\n"
-        f"- نسبة البكسلات المتغيرة بوضوح         : {changed_pixels_pct:.2f}%\n"
-        "--------------------------------------------------------------------\n"
-        f"- المنطقة الأكثر تغيرا أو تعديلا       : {most_changed_region} (متوسط الاختلاف: {regions[most_changed_region]:.2f})\n"
-        f"- المنطقة الأكثر تشابها وثباتا         : {most_similar_region} (متوسط الاختلاف: {regions[most_similar_region]:.2f})\n"
-        "--------------------------------------------------------------------\n"
-        "تفصيل شدة الاختلاف حسب مناطق الوجه:\n"
-        f"  1. الجبهة والعيون        : {top_diff:.2f}\n"
-        f"  2. الأنف والخدود         : {mid_diff:.2f}\n"
-        f"  3. الفم والابتسامة والذقن: {bot_diff:.2f}\n"
-        "====================================================================\n"
-    )
-    return diff_overlay, report
+    lines = [
+        "══════════════════════════════════════════════════════════════",
+        "🔍 تقرير المقارنة الجنائية والتشابه بين الصورتين",
+        "══════════════════════════════════════════════════════════════",
+        f"• الصورة الأولى (المرجع): {rec1['name']} — القرار: {rec1['label']} ({to_ar_digits(format(rec1['prob_fake_pct'], '.1f'))}٪ تزييف)",
+        f"• الصورة الثانية (المقارنة): {rec2['name']} — القرار: {rec2['label']} ({to_ar_digits(format(rec2['prob_fake_pct'], '.1f'))}٪ تزييف)",
+        "──────────────────────────────────────────────────────────────",
+        f"• نسبة التشابه العام بين الوجهين: {to_ar_digits(format(similarity_pct, '.2f'))}٪",
+        f"• نسبة الاختلاف العام بين الوجهين: {to_ar_digits(format(difference_pct, '.2f'))}٪",
+        f"• نسبة البكسلات المتغيرة بوضوح: {to_ar_digits(format(changed_pixels_pct, '.2f'))}٪",
+        "──────────────────────────────────────────────────────────────",
+        f"• المنطقة الأكثر تغيّراً أو تعديلاً: {most_changed_region} (شدة: {to_ar_digits(format(regions[most_changed_region], '.2f'))})",
+        f"• المنطقة الأكثر تشابهاً وثباتاً: {most_similar_region} (شدة: {to_ar_digits(format(regions[most_similar_region], '.2f'))})",
+        "──────────────────────────────────────────────────────────────",
+        "تفصيل شدة الاختلاف حسب مناطق الوجه:",
+        f"  ١) الجبهة والعيون: {to_ar_digits(format(top_diff, '.2f'))}",
+        f"  ٢) الأنف والخدود: {to_ar_digits(format(mid_diff, '.2f'))}",
+        f"  ٣) الفم والابتسامة والذقن: {to_ar_digits(format(bot_diff, '.2f'))}",
+        "══════════════════════════════════════════════════════════════",
+    ]
+    return diff_overlay, "\n".join(RLM + line for line in lines)
 
 
-# ================= 3. واجهة لوحة التحكم التفاعلية =================
+# ================= 4. واجهة لوحة التحكم التفاعلية =================
 class TruthShieldDashboard:
     def __init__(self, root):
         self.root = root
-        self.root.title("TruthShield AI - لوحة الفحص الجنائي التفاعلية")
-        self.root.geometry("1280x820")
-        self.root.configure(bg="#12161f")
+        self.root.title("TruthShield AI — لوحة الفحص الجنائي الذكية")
+        self.root.geometry("1320x860")
+        self.root.configure(bg="#0f172a")
 
         self.records = []
         self.current_idx = -1
@@ -331,16 +577,17 @@ class TruthShieldDashboard:
         self._build_ui()
 
     def _build_ui(self):
-        top_bar = Frame(self.root, bg="#1b2230", pady=10, padx=12)
+        # الشريط العلوي
+        top_bar = Frame(self.root, bg="#1e293b", pady=10, padx=12)
         top_bar.pack(fill=X, side=TOP)
 
         Label(
             top_bar,
-            text="TruthShield AI - لوحة الفحص والمقارنة الجنائية",
-            bg="#1b2230",
-            fg="#ffffff",
+            text="🛡️ TruthShield AI — لوحة الفحص الجنائي الذكية",
+            bg="#1e293b",
+            fg="#f8fafc",
             font=("Segoe UI", 13, "bold"),
-        ).pack(side=RIGHT, padx=10)
+        ).pack(side=RIGHT, padx=8)
 
         Button(
             top_bar,
@@ -352,7 +599,19 @@ class TruthShieldDashboard:
             padx=12,
             pady=5,
             relief="flat",
-        ).pack(side=LEFT, padx=5)
+        ).pack(side=LEFT, padx=4)
+
+        Button(
+            top_bar,
+            text="🖨️ طباعة التقرير المصوّر",
+            command=self.print_current_html_report,
+            bg="#0891b2",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            padx=12,
+            pady=5,
+            relief="flat",
+        ).pack(side=LEFT, padx=4)
 
         Button(
             top_bar,
@@ -361,22 +620,22 @@ class TruthShieldDashboard:
             bg="#d97706",
             fg="white",
             font=("Segoe UI", 10, "bold"),
-            padx=12,
+            padx=10,
             pady=5,
             relief="flat",
-        ).pack(side=LEFT, padx=5)
+        ).pack(side=LEFT, padx=4)
 
         Button(
             top_bar,
-            text="مقارنة صورتين (كشف الفروقات)",
+            text="مقارنة صورتين",
             command=self.open_compare_view,
             bg="#7c3aed",
             fg="white",
             font=("Segoe UI", 10, "bold"),
-            padx=12,
+            padx=10,
             pady=5,
             relief="flat",
-        ).pack(side=LEFT, padx=5)
+        ).pack(side=LEFT, padx=4)
 
         Button(
             top_bar,
@@ -385,10 +644,10 @@ class TruthShieldDashboard:
             bg="#059669",
             fg="white",
             font=("Segoe UI", 10, "bold"),
-            padx=12,
+            padx=10,
             pady=5,
             relief="flat",
-        ).pack(side=LEFT, padx=5)
+        ).pack(side=LEFT, padx=4)
 
         Button(
             top_bar,
@@ -400,18 +659,20 @@ class TruthShieldDashboard:
             padx=10,
             pady=5,
             relief="flat",
-        ).pack(side=LEFT, padx=5)
+        ).pack(side=LEFT, padx=4)
 
-        main_frame = Frame(self.root, bg="#12161f")
+        # المنطقة الرئيسية
+        main_frame = Frame(self.root, bg="#0f172a")
         main_frame.pack(fill=BOTH, expand=True, padx=10, pady=8)
 
-        sidebar = Frame(main_frame, bg="#1b2230", width=260, padx=8, pady=8)
+        # القائمة الجانبية
+        sidebar = Frame(main_frame, bg="#1e293b", width=260, padx=8, pady=8)
         sidebar.pack(side=RIGHT, fill=Y, padx=(8, 0))
 
         Label(
             sidebar,
-            text="الصور المضافة (اضغط للعرض)",
-            bg="#1b2230",
+            text="الصور المفحوصة (اضغط للعرض)",
+            bg="#1e293b",
             fg="#cbd5e1",
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="e", pady=(0, 6))
@@ -422,14 +683,14 @@ class TruthShieldDashboard:
             fg="#f8fafc",
             selectbackground="#2563eb",
             font=("Segoe UI", 10),
-            width=32,
+            width=30,
             relief="flat",
             highlightthickness=0,
         )
         self.listbox.pack(fill=BOTH, expand=True)
         self.listbox.bind("<<ListboxSelect>>", self.on_select_list)
 
-        nav_frame = Frame(sidebar, bg="#1b2230", pady=8)
+        nav_frame = Frame(sidebar, bg="#1e293b", pady=8)
         nav_frame.pack(fill=X)
         Button(
             nav_frame,
@@ -452,57 +713,117 @@ class TruthShieldDashboard:
             relief="flat",
         ).pack(side=RIGHT, padx=2)
 
-        content_frame = Frame(main_frame, bg="#12161f")
+        # منطقة المحتوى
+        content_frame = Frame(main_frame, bg="#0f172a")
         content_frame.pack(side=LEFT, fill=BOTH, expand=True)
 
-        self.verdict_var = StringVar(value="أضف صورة أو أكثر للبدء في الفحص الجنائي...")
+        # بطاقة القرار + شريط الثقة
+        verdict_card = Frame(content_frame, bg="#1e293b", padx=12, pady=8)
+        verdict_card.pack(fill=X, pady=(0, 8))
+
+        self.verdict_var = StringVar(value="أضف صورة أو أكثر للبدء في الفحص الجنائي الذكي...")
         self.verdict_label = Label(
-            content_frame,
+            verdict_card,
             textvariable=self.verdict_var,
             bg="#1e293b",
             fg="#f8fafc",
-            font=("Segoe UI", 11, "bold"),
-            pady=10,
+            font=("Segoe UI", 12, "bold"),
+            anchor="e",
         )
-        self.verdict_label.pack(fill=X, pady=(0, 8))
+        self.verdict_label.pack(fill=X)
 
-        self.panels_frame = Frame(content_frame, bg="#12161f")
+        self.conf_bar = ttk.Progressbar(
+            verdict_card, orient="horizontal", mode="determinate", maximum=100
+        )
+        self.conf_bar.pack(fill=X, pady=(6, 2))
+
+        # اللوحات الأربع
+        self.panels_frame = Frame(content_frame, bg="#0f172a")
         self.panels_frame.pack(fill=X, pady=(0, 8))
 
         self.panel_labels = []
         self.panel_titles = [
-            "1. الوجه / الصورة المفحوصة",
-            "2. خريطة حساسية V2 (Occlusion)",
-            "3. تحليل مستوى الخطأ (ELA)",
-            "4. طيف الترددات (FFT)",
+            "١. الوجه / الصورة المفحوصة",
+            "٢. خريطة الحساسية (Occlusion)",
+            "٣. تحليل مستوى الخطأ (ELA)",
+            "٤. طيف الترددات (FFT)",
         ]
         for title in self.panel_titles:
-            box = Frame(self.panels_frame, bg="#1b2230", padx=6, pady=6)
+            box = Frame(self.panels_frame, bg="#1e293b", padx=6, pady=6)
             box.pack(side=LEFT, expand=True, fill=BOTH, padx=4)
             Label(
                 box,
                 text=title,
-                bg="#1b2230",
-                fg="#94a3b8",
+                bg="#1e293b",
+                fg="#cbd5e1",
                 font=("Segoe UI", 9, "bold"),
             ).pack()
-            lbl = Label(box, bg="#0f172a", width=220, height=220)
+            lbl = Label(box, bg="#0f172a", width=210, height=210)
             lbl.pack(pady=4)
             self.panel_labels.append(lbl)
 
-        report_frame = Frame(content_frame, bg="#1b2230", padx=10, pady=8)
+        # شريط التعلم المستمر (Human-in-the-Loop)
+        feedback_bar = Frame(content_frame, bg="#1e293b", padx=10, pady=6)
+        feedback_bar.pack(fill=X, pady=(0, 8))
+
+        Label(
+            feedback_bar,
+            text="🧠 التعلم المستمر (حفظ مؤكد لتقوية النموذج في EXP-002):",
+            bg="#1e293b",
+            fg="#e2e8f0",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side=RIGHT, padx=6)
+
+        Button(
+            feedback_bar,
+            text="✅ تأكيد حقيقية وحفظ للتدريب",
+            command=lambda: self.confirm_current_label("REAL"),
+            bg="#059669",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=3,
+            relief="flat",
+        ).pack(side=LEFT, padx=4)
+
+        Button(
+            feedback_bar,
+            text="❌ تأكيد مزيفة وحفظ للتدريب",
+            command=lambda: self.confirm_current_label("FAKE"),
+            bg="#dc2626",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=3,
+            relief="flat",
+        ).pack(side=LEFT, padx=4)
+
+        Button(
+            feedback_bar,
+            text="⚠️ حفظ كمشتبه بها للمراجعة",
+            command=lambda: self.confirm_current_label("SUSPICIOUS"),
+            bg="#d97706",
+            fg="white",
+            font=("Segoe UI", 9, "bold"),
+            padx=10,
+            pady=3,
+            relief="flat",
+        ).pack(side=LEFT, padx=4)
+
+        # التقرير الجنائي المفصل
+        report_frame = Frame(content_frame, bg="#1e293b", padx=10, pady=8)
         report_frame.pack(fill=BOTH, expand=True)
 
         Label(
             report_frame,
-            text="التقرير الجنائي المفصل",
-            bg="#1b2230",
+            text="التقرير الجنائي الذكي المفصل",
+            bg="#1e293b",
             fg="#e2e8f0",
             font=("Segoe UI", 10, "bold"),
         ).pack(anchor="e", pady=(0, 4))
 
         scroll = Scrollbar(report_frame)
-        scroll.pack(side=RIGHT, fill=Y)
+        scroll.pack(side=LEFT, fill=Y)
         self.report_text = Text(
             report_frame,
             bg="#0f172a",
@@ -510,7 +831,7 @@ class TruthShieldDashboard:
             font=("Segoe UI", 10),
             yscrollcommand=scroll.set,
             relief="flat",
-            padx=12,
+            padx=14,
             pady=10,
             wrap="word",
         )
@@ -520,14 +841,14 @@ class TruthShieldDashboard:
 
         self.status_var = StringVar(
             value=(
-                f"جاهز | زمن تحميل النموذجين: {load_time_ms:.0f} ms | "
-                f"الدمج {CALIB_NOTE}: umm {engine.w_umm:.2f} + V2 {engine.w_v2:.2f}"
+                f"جاهز | زمن تحميل النموذجين: {to_ar_digits(format(load_time_ms, '.0f'))} مللي ثانية | "
+                f"الدمج {CALIB_NOTE}: UMM ({to_ar_digits(format(engine.w_umm, '.2f'))}) + V2 ({to_ar_digits(format(engine.w_v2, '.2f'))})"
             )
         )
         Label(
             self.root,
             textvariable=self.status_var,
-            bg="#0f172a",
+            bg="#020617",
             fg="#94a3b8",
             anchor="e",
             padx=10,
@@ -540,18 +861,52 @@ class TruthShieldDashboard:
         self.report_text.insert(END, text, "rtl")
         self.report_text.see("1.0")
 
-    def _append_record(self, rec):
+    def _append_record(self, rec, auto_archive=True):
+        if auto_archive:
+            try:
+                save_feedback_sample(rec, rec["label"], source_mode="auto")
+            except Exception:
+                pass
+
         self.records.append(rec)
         tag = (
-            "[FAKE]"
+            "[مزيفة]"
             if rec["label"] == "FAKE"
-            else ("[SUSP]" if rec["label"] == "SUSPICIOUS" else "[REAL]")
+            else ("[مشتبه]" if rec["label"] == "SUSPICIOUS" else "[حقيقية]")
         )
         self.listbox.insert(END, f"{tag} {rec['name']}")
         self.current_idx = len(self.records) - 1
         self.listbox.selection_clear(0, END)
         self.listbox.selection_set(self.current_idx)
         self.show_record(self.current_idx)
+
+    def confirm_current_label(self, verified_label):
+        if self.current_idx < 0 or not self.records:
+            messagebox.showinfo("تنبيه", "اختر صورة مفحوصة أولاً لتأكيد تصنيفها وحفظها.")
+            return
+
+        rec = self.records[self.current_idx]
+        saved_path = save_feedback_sample(rec, verified_label, source_mode="verified")
+        rec["verified_label"] = verified_label
+        ar_map = {"REAL": "حقيقية", "FAKE": "مزيفة", "SUSPICIOUS": "مشتبه بها"}
+        self.status_var.set(
+            f"تم حفظ العينة المؤكدة ({ar_map[verified_label]}) لتدريب EXP-002 في: {saved_path}"
+        )
+        messagebox.showinfo(
+            "تم الحفظ للتعلم المستمر",
+            f"تم حفظ الصورة بتصنيف مؤكّد ({ar_map[verified_label]}) في:\n{saved_path.resolve()}\n\n"
+            "ستُستخدم هذه العينات المؤكدة لتقوية النموذج في الجولة التدريبية القادمة (EXP-002).",
+        )
+
+    def print_current_html_report(self):
+        if self.current_idx < 0 or not self.records:
+            messagebox.showinfo("تنبيه", "اختر صورة مفحوصة أولاً لطباعة تقريرها المصوّر.")
+            return
+
+        rec = self.records[self.current_idx]
+        html_path = export_printable_html_report(rec)
+        webbrowser.open(html_path.resolve().as_uri())
+        self.status_var.set(f"تم فتح التقرير المصوّر الجاهز للطباعة: {html_path.name}")
 
     def add_images(self):
         paths = filedialog.askopenfilenames(
@@ -562,16 +917,18 @@ class TruthShieldDashboard:
             return
 
         for i, path in enumerate(paths, start=1):
-            self.status_var.set(f"جاري فحص الصورة {i}/{len(paths)}: {Path(path).name} ...")
+            self.status_var.set(f"جاري فحص الصورة {to_ar_digits(i)}/{to_ar_digits(len(paths))}: {Path(path).name} ...")
             self.root.update()
             try:
                 rec = analyze_single_image(path)
-                self._append_record(rec)
+                self._append_record(rec, auto_archive=True)
             except Exception as e:
                 messagebox.showerror("خطأ", f"تعذر فحص {path}:\n{e}")
 
         if self.records:
-            self.status_var.set(f"تم فحص {len(self.records)} صورة بنجاح.")
+            self.status_var.set(
+                f"تم فحص وأرشفة {to_ar_digits(len(self.records))} صورة بنجاح في feedback_data/auto_archive."
+            )
 
     def tamper_and_analyze_current(self):
         if self.current_idx < 0 or not self.records:
@@ -585,12 +942,12 @@ class TruthShieldDashboard:
         win = Toplevel(self.root)
         win.title("تلاعب وفحص صورة")
         win.geometry("440x220")
-        win.configure(bg="#1b2230")
+        win.configure(bg="#1e293b")
 
         Label(
             win,
             text=f"الصورة المحددة: {base_rec['name']}",
-            bg="#1b2230",
+            bg="#1e293b",
             fg="#e2e8f0",
             font=("Segoe UI", 10, "bold"),
         ).pack(pady=(14, 6))
@@ -598,7 +955,7 @@ class TruthShieldDashboard:
         Label(
             win,
             text="اختر نوع التلاعب المراد تطبيقه ثم فحصه:",
-            bg="#1b2230",
+            bg="#1e293b",
             fg="#cbd5e1",
             font=("Segoe UI", 9),
         ).pack(pady=(2, 4))
@@ -621,7 +978,7 @@ class TruthShieldDashboard:
 
             tampered_rgb = apply_controlled_tamper(base_rec["orig_rgb"], mode=mode_key)
             out_dir = Path("outputs/tamper")
-            out_dir.mkdir(exist_ok=True)
+            out_dir.mkdir(parents=True, exist_ok=True)
             stem = Path(base_rec["name"]).stem
             out_file = out_dir / f"{stem}_tampered_{mode_key}.png"
             cv2.imencode(".png", cv2.cvtColor(tampered_rgb, cv2.COLOR_RGB2BGR))[1].tofile(
@@ -631,26 +988,18 @@ class TruthShieldDashboard:
             tampered_rec = analyze_rgb_array(
                 tampered_rgb, out_file.name, out_file.resolve()
             )
-            self._append_record(tampered_rec)
+            self._append_record(tampered_rec, auto_archive=False)
 
             delta_fake = tampered_rec["prob_fake_pct"] - base_rec["prob_fake_pct"]
-            cmp_summary = (
-                f"نتيجة تجربة التلاعب على الصورة: {base_rec['name']}\n"
-                f"نوع التلاعب: {mode_key}\n"
-                f"--------------------------------------------------------------------\n"
-                f"- قبل التلاعب: {base_rec['label']} | تزييف: {base_rec['prob_fake_pct']:.2f}% "
-                f"(umm: {base_rec['umm_fake_pct']:.1f}% | V2: {base_rec['v2_fake_pct']:.1f}%)\n"
-                f"- بعد التلاعب: {tampered_rec['label']} | تزييف: {tampered_rec['prob_fake_pct']:.2f}% "
-                f"(umm: {tampered_rec['umm_fake_pct']:.1f}% | V2: {tampered_rec['v2_fake_pct']:.1f}%)\n"
-                f"- التغير في نسبة التزييف: {delta_fake:+.2f}%\n"
-                f"- تم حفظ النسخة المعدلة في: {out_file.resolve()}\n"
-                f"--------------------------------------------------------------------\n\n"
-            )
+            cmp_lines = [
+                f"🧪 نتيجة تجربة التلاعب على الصورة: {base_rec['name']} (النمط: {mode_key})",
+                f"• قبل التلاعب: {base_rec['label']} ({to_ar_digits(format(base_rec['prob_fake_pct'], '.2f'))}٪ تزييف)",
+                f"• بعد التلاعب: {tampered_rec['label']} ({to_ar_digits(format(tampered_rec['prob_fake_pct'], '.2f'))}٪ تزييف)",
+                f"• التغير في نسبة التزييف: {to_ar_digits(format(delta_fake, '+.2f'))}٪",
+                "",
+            ]
+            cmp_summary = "\n".join(RLM + line for line in cmp_lines) + "\n"
             self._set_report_text(cmp_summary + format_single_report(tampered_rec))
-            self.status_var.set(
-                f"تم التلاعب والفحص: {base_rec['name']} ({base_rec['prob_fake_pct']:.1f}%) -> "
-                f"{tampered_rec['name']} ({tampered_rec['prob_fake_pct']:.1f}%)"
-            )
 
         Button(
             win,
@@ -690,7 +1039,7 @@ class TruthShieldDashboard:
         self.tk_images.clear()
         for lbl, arr in zip(self.panel_labels, imgs_rgb):
             pil_im = Image.fromarray(np.ascontiguousarray(arr)).resize(
-                (220, 220), Image.Resampling.LANCZOS
+                (210, 210), Image.Resampling.LANCZOS
             )
             tk_im = ImageTk.PhotoImage(pil_im)
             self.tk_images.append(tk_im)
@@ -698,11 +1047,19 @@ class TruthShieldDashboard:
 
     def show_record(self, idx):
         rec = self.records[idx]
+        ar_verdict = {
+            "REAL": "حقيقية",
+            "SUSPICIOUS": "مشتبه بها",
+            "FAKE": "مزيفة",
+        }.get(rec["label"], rec["label"])
+
         self.verdict_var.set(
-            f"[{idx+1}/{len(self.records)}] {rec['name']}  |  القرار: {rec['label']} ({rec['confidence']:.1f}%)  "
-            f"|  umm: {rec['umm_fake_pct']:.1f}%  |  V2: {rec['v2_fake_pct']:.1f}%"
+            f"{RLM}[{to_ar_digits(idx + 1)}/{to_ar_digits(len(self.records))}] {rec['name']}  |  "
+            f"القرار: {ar_verdict} ({to_ar_digits(format(rec['confidence'], '.1f'))}٪)  |  "
+            f"UMM: {to_ar_digits(format(rec['umm_fake_pct'], '.1f'))}٪  |  V2: {to_ar_digits(format(rec['v2_fake_pct'], '.1f'))}٪"
         )
         self.verdict_label.config(fg=rec["color"])
+        self.conf_bar["value"] = rec["confidence"]
 
         self._set_panel_images(
             [rec["face_rgb"], rec["heatmap_rgb"], rec["ela_rgb"], rec["fft_rgb"]]
@@ -717,17 +1074,17 @@ class TruthShieldDashboard:
         win = Toplevel(self.root)
         win.title("اختيار صورتين للمقارنة الجنائية")
         win.geometry("420x200")
-        win.configure(bg="#1b2230")
+        win.configure(bg="#1e293b")
 
         names = [f"{i+1}. {r['name']}" for i, r in enumerate(self.records)]
-        Label(win, text="اختر الصورة الأولى (المرجع):", bg="#1b2230", fg="white").pack(
+        Label(win, text="اختر الصورة الأولى (المرجع):", bg="#1e293b", fg="white").pack(
             pady=(12, 2)
         )
         cb1 = ttk.Combobox(win, values=names, state="readonly", width=45)
         cb1.current(0)
         cb1.pack()
 
-        Label(win, text="اختر الصورة الثانية (للمقارنة):", bg="#1b2230", fg="white").pack(
+        Label(win, text="اختر الصورة الثانية (للمقارنة):", bg="#1e293b", fg="white").pack(
             pady=(12, 2)
         )
         cb2 = ttk.Combobox(win, values=names, state="readonly", width=45)
@@ -740,8 +1097,9 @@ class TruthShieldDashboard:
             rec1, rec2 = self.records[i1], self.records[i2]
             diff_overlay, cmp_report = compare_two_records(rec1, rec2)
 
-            self.verdict_var.set(f"مقارنة جنائية: {rec1['name']}  مقابل  {rec2['name']}")
+            self.verdict_var.set(f"{RLM}مقارنة جنائية: {rec1['name']}  مقابل  {rec2['name']}")
             self.verdict_label.config(fg="#a78bfa")
+            self.conf_bar["value"] = 0
             self._set_panel_images(
                 [rec1["face_rgb"], rec2["face_rgb"], diff_overlay, rec2["ela_rgb"]]
             )
@@ -764,20 +1122,19 @@ class TruthShieldDashboard:
             messagebox.showinfo("تنبيه", "لا توجد صور مفحوصة لحفظ تقريرها.")
             return
 
-        out_path = Path(
-            f"outputs/TruthShield_Full_Report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
-        )
+        REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+        out_path = REPORTS_DIR / f"TruthShield_Full_Report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
         lines = [
-            "====================================================================",
-            f"التقرير الجنائي الشامل - TruthShield AI ({datetime.now().strftime('%Y-%m-%d %H:%M:%S')})",
-            f"عدد الصور المفحوصة: {len(self.records)}",
-            "====================================================================\n",
+            f"{RLM}══════════════════════════════════════════════════════════════",
+            f"{RLM}التقرير الجنائي الشامل — TruthShield AI ({to_ar_digits(datetime.now().strftime('%Y-%m-%d %H:%M:%S'))})",
+            f"{RLM}عدد الصور المفحوصة: {to_ar_digits(len(self.records))}",
+            f"{RLM}══════════════════════════════════════════════════════════════\n",
         ]
         for idx, rec in enumerate(self.records, start=1):
-            lines.append(f"الصورة رقم ({idx}):")
+            lines.append(f"{RLM}الصورة رقم ({to_ar_digits(idx)}):")
             lines.append(format_single_report(rec))
 
-        out_path.write_text("\n".join(lines), encoding="utf-8")
+        out_path.write_text("\n".join(lines), encoding="utf-8-sig")
         messagebox.showinfo("تم الحفظ", f"تم حفظ التقرير الشامل في:\n{out_path.resolve()}")
 
     def clear_all(self):
@@ -787,6 +1144,7 @@ class TruthShieldDashboard:
         self.report_text.delete("1.0", END)
         self.verdict_var.set("تم مسح القائمة. أضف صوراً جديدة للبدء...")
         self.verdict_label.config(fg="#f8fafc")
+        self.conf_bar["value"] = 0
         for lbl in self.panel_labels:
             lbl.config(image="")
         self.tk_images.clear()
